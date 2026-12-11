@@ -1,26 +1,57 @@
 import typescript from "@rollup/plugin-typescript";
-import {dts} from "rollup-plugin-dts";
+import { dts } from "rollup-plugin-dts";
 
-export default [{
-    input: 'src/index.ts',
+export default [
+  {
+    input: "src/index.ts",
     output: [
-        {
-            file: 'dist/index.esm.js',
-            format: 'esm',
-        },
-        {
-            file: 'dist/index.cjs.js',
-            format: 'cjs',
-        },
+      {
+        file: "dist/esm/index.js",
+        format: "esm",
+      },
+      {
+        file: "dist/cjs/index.js",
+        format: "cjs",
+      },
     ],
-    external: ['node:fs/promises', 'node:path', 'glob', 'cheerio'],
+    external: [
+      "node:fs/promises",
+      "node:path",
+      "fast-xml-parser",
+      "fast-xml-builder",
+    ],
     plugins: [typescript()],
-}, {
-    input: 'src/index.ts',
+  },
+  {
+    input: "src/element.ts",
+    output: [
+      {
+        file: "dist/esm/element.js",
+        format: "esm",
+      },
+      {
+        file: "dist/cjs/element.js",
+        format: "cjs",
+      },
+    ],
+    plugins: [typescript()],
+  },
+  {
+    input: "src/index.ts",
     output: {
-        file: 'dist/index.d.ts',
-        format: 'es',
+      file: "dist/types/index.d.ts",
+      format: "es",
     },
-    external: ['fs', 'path', 'glob', 'cheerio'],
-    plugins: [dts()]
-}]
+    external: ["node:fs/promises", "path"],
+    plugins: [dts()],
+  },
+  {
+    input: "src/element.ts",
+    output: {
+      file: "dist/types/element.d.ts",
+      format: "es",
+    },
+    external: ["node:fs/promises", "path"],
+    plugins: [dts()],
+  },
+];

@@ -1,125 +1,164 @@
-import type {Plugin} from 'rollup'
+import fs from "node:fs/promises";
+import { parse } from "node:path";
+import { XMLParser } from "fast-xml-parser";
+import XMLBuilder from "fast-xml-builder";
 
-import fs from 'node:fs/promises'
-import {glob} from 'glob'
-import {parse} from 'node:path'
-import {Cheerio, CheerioAPI, load} from 'cheerio'
-import type {AnyNode} from "domhandler";
+import {
+  Plugin,
+  SvgSpriteRenameCallback,
+  SvgSpriteConfig,
+  XmlElementArray,
+  XmlTagNode,
+  XmlTextNode,
+} from "./types.js";
 
+import {
+  toArray,
+  wrapUMD,
+  textProp,
+  xmlProp,
+  attrProp,
+  svgNamespace,
+} from "./utils.js";
 
-export interface FileParseInfo {
-    name: string
-    dir: string
-}
+const xmlOptions = {
+  ignoreAttributes: false,
+  attributeNamePrefix: "",
+  preserveOrder: true,
+  ignoreDeclaration: true,
+  suppressEmptyNode: true,
+  format: false,
+};
 
-export interface RenameCallback {
-    (info: FileParseInfo): string
-}
+const xmlParser = new XMLParser(xmlOptions);
+const xmlBuilder = new XMLBuilder(xmlOptions);
 
-export interface SvgSpriteConfig {
-    source: string[] | string
-    target: string[] | string
-    json?: string[] | string | false
-    rename?: RenameCallback
-}
+const buildSvgSprite = (defs: XmlTagNode[]) => {
+  return xmlBuilder.build([
+    {
+      [xmlProp]: [],
+      [attrProp]: {
+        version: "1.0",
+        encoding: "UTF-8",
+      },
+    },
+    {
+      [attrProp]: {
+        xmlns: svgNamespace,
+      },
+      svg: [
+        {
+          defs: defs,
+        },
+      ],
+    },
+  ]);
+};
 
-
-const template = '<?xml version="1.0" encoding="UTF-8"?><svg><defs></defs></svg>'
-
-const loadXML = (text: string) => {
-    const cheerio = load(text, {
-        xml: true,
-    });
-    cheerio('*').contents()
-        .filter((_, el) =>
-            el.type === 'comment' || el.type === 'text'
-        )
-        .remove()
-    return cheerio
-}
-
-const toArray = (value: any) => {
-    return value ? Array.isArray(value) ? value : [value] : []
-}
+const parseXmlObject = (node: XmlTagNode | XmlTextNode) => {
+  const { [attrProp]: attrs = {}, ...props } = node as XmlTagNode;
+  const [tag] = Object.keys(props);
+  const result: any[] = [];
+  const content = props[tag];
+  if (tag === textProp) {
+    result.push(content);
+  } else {
+    if (tag === "svg") {
+      delete attrs.xmlns;
+    }
+    delete attrs.class;
+    result.push(tag);
+    result.push(attrs);
+    if (Array.isArray(content)) {
+      const children = content.map(parseXmlObject);
+      if (children.length) {
+        result.push(children);
+      }
+    }
+  }
+  return result as XmlElementArray;
+};
 
 class SvgSprite {
-    private readonly source: string[];
-    private readonly target: string[];
-    private readonly json: string[];
-    private readonly rename: RenameCallback;
-    private readonly element: CheerioAPI;
-    private root: Cheerio<AnyNode>;
-    private defs: Cheerio<AnyNode>;
-    private item: Cheerio<AnyNode>;
-    private readonly list: Map<string, [Record<string,string>, string]>;
-
-    constructor({source, target, rename, json}: SvgSpriteConfig) {
-        this.source = toArray(source)
-        this.target = toArray(target)
-        this.json = toArray(json)
-        this.rename = rename as RenameCallback
-        this.element = loadXML(template)
-        this.item = loadXML('<g></g>')('g:eq(0)')
-        this.root = this.element('svg:eq(0)')
-        this.defs = this.element('defs:eq(0)')
-        this.list = new Map<string,[Record<string, any>, string]>()
-        this.root.attr('xmlns', 'http://www.w3.org/2000/svg')
-        this.root.attr('xmlns:xlink', 'http://www.w3.org/1999/xlink')
+  private readonly source: string[];
+  private readonly target: string[];
+  private readonly json: string[];
+  private readonly javascript: string[];
+  private readonly rename: SvgSpriteRenameCallback;
+  private readonly result: Map<string, XmlTagNode[]>;
+  private readonly namespace: string;
+  constructor({
+    source,
+    target,
+    json,
+    javascript,
+    rename,
+    namespace,
+  }: SvgSpriteConfig) {
+    this.source = toArray(source);
+    this.target = toArray(target);
+    this.json = toArray(json);
+    this.javascript = toArray(javascript);
+    this.namespace = namespace || "svgSprite";
+    this.rename = rename as SvgSpriteRenameCallback;
+    this.result = new Map<string, XmlTagNode[]>();
+  }
+  async bundle() {
+    this.result.clear();
+    for await (let item of fs.glob(this.source)) {
+      const content = await fs.readFile(item);
+      const info = parse(item);
+      const name = this.rename ? this.rename(info) : info.name;
+      this.result.set(name, xmlParser.parse(content));
     }
-    add(name: string, content: string) {
-        const svg = loadXML(content)('svg:eq(0)')
-        const group = this.item.clone()
-        this.list.set(name, [svg.attr() as Record<string, any>, svg.html() as string])
-        group.attr('id', name)
-        group.append(svg)
-        this.defs.append(group)
+  }
+  async write(path: string, output: string) {
+    await fs.mkdir(parse(path).dir, { recursive: true });
+    await fs.writeFile(path, output);
+  }
+  async output() {
+    const list: any[] = Array.from(this.result);
+    if (this.target.length) {
+      const defs: XmlTagNode[] = list.map(([id, g]) => {
+        return { [attrProp]: { id }, g };
+      });
+      const output = buildSvgSprite(defs);
+      for (let path of this.target) {
+        await this.write(path, output);
+      }
     }
-    xml() {
-        return this.element.xml()
+    if (this.javascript.length) {
+      const result = list.map(([id, [node]]) => [id, parseXmlObject(node)]);
+      const output = wrapUMD(this.namespace, Object.fromEntries(result));
+      for (let path of this.javascript) {
+        await this.write(path, output);
+      }
     }
-    start() {
-        this.defs.empty()
-        this.list.clear()
-        return this;
+    if (this.json.length) {
+      const result = list.map(([id, nodes]) => [id, xmlBuilder.build(nodes)]);
+      const output = JSON.stringify(Object.fromEntries(result));
+      for (let path of this.json) {
+        await this.write(path, output);
+      }
     }
-    async bundle() {
-        const list = await glob(this.source, {})
-        for (let item of list) {
-            const content = await fs.readFile(item)
-            const info = parse(item)
-            const name = this.rename ? this.rename(info) : info.name
-            this.add(name, content.toString())
-        }
-    }
-    async output() {
-        const output = this.xml()
-        for (let path of this.json) {
-            await fs.mkdir(parse(path).dir, {recursive: true})
-            await fs.writeFile(path, JSON.stringify(Object.fromEntries(this.list)))
-        }
-        for (let path of this.target) {
-            await fs.mkdir(parse(path).dir, {recursive: true})
-            await fs.writeFile(path, output)
-        }
-    }
+  }
 }
 
 export const svgSprite = async (config: SvgSpriteConfig) => {
-    const sprite = new SvgSprite(config)
-    await sprite.start().bundle()
-    await sprite.output()
-}
+  const sprite = new SvgSprite(config);
+  await sprite.bundle();
+  await sprite.output();
+};
 
 export const svgRollupSprite = (config: SvgSpriteConfig): Plugin => {
-    const sprite = new SvgSprite(config)
-    return {
-        name: 'svg-sprite',
-        async buildStart() {
-            await sprite.start().bundle()
-        },
-        async buildEnd() {
-            await sprite.output()
-        },
-    }
-}
-
+  const sprite = new SvgSprite(config);
+  return {
+    name: "svg-sprite",
+    async buildStart() {
+      await sprite.bundle();
+    },
+    async buildEnd() {
+      await sprite.output();
+    },
+  };
+};
